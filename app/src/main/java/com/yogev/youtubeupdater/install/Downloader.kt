@@ -26,40 +26,51 @@ class Downloader(private val context: Context) {
                 return@withContext target
             }
 
-            val request = Request.Builder().url(remote.downloadUrl).build()
-            Http.client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) throw IOException("הורדה נכשלה (${resp.code})")
-                val body = resp.body ?: throw IOException("תשובה ריקה")
-                val total = body.contentLength().takeIf { it > 0 } ?: remote.sizeBytes
-                val digest = MessageDigest.getInstance("SHA-256")
-
-                body.byteStream().use { input ->
-                    target.outputStream().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var read = 0L
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val n = input.read(buffer)
-                            if (n == -1) break
-                            output.write(buffer, 0, n)
-                            digest.update(buffer, 0, n)
-                            read += n
-                            if (total > 0) onProgress((read.toFloat() / total).coerceIn(0f, 1f))
-                        }
-                    }
-                }
-
-                val expected = remote.sha256
-                if (expected != null) {
-                    val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (!actual.equals(expected, ignoreCase = true)) {
-                        target.delete()
-                        throw IOException("אימות SHA-256 נכשל — הקובץ נמחק")
-                    }
-                }
+            // Written under a temporary name: a cancelled download can still be
+            // finishing its last buffer when the same APK is requested again.
+            val part = File.createTempFile(remote.assetName, ".part", dir)
+            try {
+                fetch(remote, part, onProgress)
+                if (!part.renameTo(target)) throw IOException("שמירת הקובץ נכשלה")
+            } finally {
+                part.delete()
             }
             target
         }
+
+    private suspend fun fetch(remote: RemoteRelease, file: File, onProgress: (Float) -> Unit) {
+        val request = Request.Builder().url(remote.downloadUrl).build()
+        Http.client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("הורדה נכשלה (${resp.code})")
+            val body = resp.body ?: throw IOException("תשובה ריקה")
+            val total = body.contentLength().takeIf { it > 0 } ?: remote.sizeBytes
+            val digest = MessageDigest.getInstance("SHA-256")
+
+            body.byteStream().use { input ->
+                file.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    var read = 0L
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val n = input.read(buffer)
+                        if (n == -1) break
+                        output.write(buffer, 0, n)
+                        digest.update(buffer, 0, n)
+                        read += n
+                        if (total > 0) onProgress((read.toFloat() / total).coerceIn(0f, 1f))
+                    }
+                }
+            }
+
+            val expected = remote.sha256
+            if (expected != null) {
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!actual.equals(expected, ignoreCase = true)) {
+                    throw IOException("אימות SHA-256 נכשל — הקובץ נמחק")
+                }
+            }
+        }
+    }
 
     /** A previously downloaded file counts as valid if its SHA-256 (when known)
      *  or size matches — so we install instead of re-downloading. */

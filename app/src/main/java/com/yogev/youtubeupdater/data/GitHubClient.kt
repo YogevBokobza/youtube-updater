@@ -65,8 +65,11 @@ class GitHubClient(
     private fun pickFrom(releases: List<GhRelease>, source: UpdateSource): RemoteRelease? {
         var best: RemoteRelease? = null
         for (release in releases) {
+            val pattern = listOfNotNull(source.assetPattern, source.fallbackAssetPattern)
+                .firstOrNull { p -> release.assets.any { p.matches(it.name) } }
+                ?: continue
             for (asset in release.assets) {
-                val match = source.assetPattern.matchEntire(asset.name) ?: continue
+                val match = pattern.matchEntire(asset.name) ?: continue
                 val version = match.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() } ?: continue
                 if (best == null || Versions.compare(version, best!!.version) > 0) {
                     best = RemoteRelease(

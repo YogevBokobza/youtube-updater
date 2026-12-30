@@ -7,39 +7,45 @@ import android.content.Intent
 import android.content.IntentFilter
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.yogev.youtubeupdater.YouTubeUpdaterApp
 import com.yogev.youtubeupdater.data.AppStatus
 import com.yogev.youtubeupdater.data.Prefs
+import com.yogev.youtubeupdater.data.Sources
 import com.yogev.youtubeupdater.data.UpdateRepository
-import com.yogev.youtubeupdater.install.ApkInstaller
-import com.yogev.youtubeupdater.install.Downloader
+import com.yogev.youtubeupdater.install.UpdateRequest
+import com.yogev.youtubeupdater.install.UpdateState
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     data class UiState(
         val items: List<AppStatus> = emptyList(),
         val loading: Boolean = false,
-        val error: String? = null,
-        val busyKey: String? = null,
-        val progress: Float = 0f,
+        /** Running and just-finished updates, by source key. */
+        val updates: Map<String, UpdateState> = emptyMap(),
         val token: String = "",
         val includePrereleases: Boolean = false,
-        /** Set once to tell the UI to fire a system uninstall prompt for this package. */
-        val pendingUninstallPackage: String? = null,
-        /** Source key currently mid "download → uninstall → auto-install" replace flow. */
-        val replacingKey: String? = null,
-    )
+    ) {
+        /** What the "update all" button would start now. */
+        val updateAllItems: List<AppStatus>
+            get() = items.filter { it.inUpdateAll && updates[it.source.key]?.isActive != true }
+    }
 
     private val repo = UpdateRepository(app)
     private val prefs = Prefs(app)
-    private val downloader = Downloader(app)
+    private val queue = (app as YouTubeUpdaterApp).updateQueue
 
-    // Mirrors state.replacingKey; used by refresh() to notice the uninstall completed.
-    private var pendingReplaceKey: String? = null
+    /** Packages to open the system uninstall prompt for. */
+    val uninstallRequests: Flow<String> = queue.uninstallRequests
 
     private val _state = MutableStateFlow(
         UiState(
@@ -49,10 +55,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
 
-    // A refresh requested while one is running; replayed when it finishes so a
-    // package change that lands mid-refresh isn't lost.
+    // A refresh requested while one is running; replayed when it finishes.
     private var rerun = false
     private var rerunForce = false
+
+    /** Errors of the last GitHub check, kept while only the device side is re-read. */
+    private var fetchErrors: Map<String, String> = emptyMap()
+
+    // Reads in order, so an older snapshot never replaces a newer one.
+    private val readLock = Mutex()
 
     /**
      * The screen refreshes on resume, but the install dialog closes before the
@@ -62,7 +73,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            refresh()
+            viewModelScope.launch { readInstalled() }
         }
     }
 
@@ -74,6 +85,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             addDataScheme("package")
         }
         app.registerReceiver(packageReceiver, filter)
+
+        viewModelScope.launch {
+            queue.states.collect { updates -> _state.update { it.copy(updates = updates) } }
+        }
+        viewModelScope.launch {
+            queue.states
+                .map { all -> all.filterValues { it is UpdateState.Installed }.keys }
+                .distinctUntilChanged()
+                .collect { readInstalled() }
+        }
         refresh()
     }
 
@@ -89,79 +110,44 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             rerunForce = rerunForce || force
             return
         }
+        _state.update { it.copy(loading = true) }
         viewModelScope.launch {
-            _state.update { it.copy(loading = true, error = null) }
-            val items = repo.loadStatuses(force)
-            _state.update { it.copy(items = items, loading = false) }
+            // Show the device's state first; GitHub can take seconds.
+            readInstalled()
+            fetchErrors = repo.fetchRemotes(force)
+            readInstalled()
+            _state.update { it.copy(loading = false) }
             if (rerun) {
                 val again = rerunForce
                 rerun = false
                 rerunForce = false
                 refresh(again)
             }
-
-            // If we're waiting for the user to confirm an uninstall (as part of a
-            // signature-mismatch replace), and the package is now gone, finish the job.
-            val key = pendingReplaceKey
-            if (key != null) {
-                val status = items.firstOrNull { it.source.key == key }
-                if (status != null && !status.isInstalled) {
-                    pendingReplaceKey = null
-                    _state.update { it.copy(replacingKey = null) }
-                    performInstall(status)
-                }
-            }
         }
     }
 
-    /** Download (if needed) and install/update — routes through [replaceApp] first
-     *  when the installed build has the wrong signature. */
-    fun updateApp(status: AppStatus) {
-        if (status.signatureMismatch) replaceApp(status) else performInstall(status)
+    /** Re-reads installed versions only, so the cards change without waiting for GitHub. */
+    private suspend fun readInstalled() = readLock.withLock {
+        val items = repo.installedStatuses(fetchErrors)
+        _state.update { it.copy(items = items) }
     }
 
-    fun consumePendingUninstall() {
-        _state.update { it.copy(pendingUninstallPackage = null) }
-    }
-
-    private fun performInstall(status: AppStatus) {
-        val remote = status.remote ?: return
-        if (_state.value.busyKey != null) return
-        viewModelScope.launch {
-            _state.update { it.copy(busyKey = status.source.key, progress = 0f, error = null) }
-            try {
-                val apk = downloader.download(remote) { p ->
-                    _state.update { it.copy(progress = p) }
-                }
-                ApkInstaller.install(getApplication(), apk, status.source.displayName)
-            } catch (e: Exception) {
-                _state.update { it.copy(error = e.message ?: "שגיאה בהתקנה") }
-            } finally {
-                _state.update { it.copy(busyKey = null, progress = 0f) }
-            }
+    /** Queue downloads and installs; apps already in the queue are left alone. */
+    fun update(statuses: List<AppStatus>) {
+        for (status in statuses) {
+            queue.enqueue(
+                UpdateRequest(
+                    key = status.source.key,
+                    label = status.source.displayName,
+                    remote = status.remote ?: continue,
+                    uninstallFirst = status.source.packageName.takeIf { status.signatureMismatch },
+                    isSelf = status.source.key == Sources.SELF.key,
+                )
+            )
         }
     }
 
-    /** Downloads the new build, then asks the UI to prompt an uninstall of the
-     *  wrongly-signed installed one; [refresh] auto-installs once it's gone. */
-    private fun replaceApp(status: AppStatus) {
-        val remote = status.remote ?: return
-        if (_state.value.busyKey != null) return
-        viewModelScope.launch {
-            _state.update {
-                it.copy(busyKey = status.source.key, progress = 0f, error = null, replacingKey = status.source.key)
-            }
-            try {
-                downloader.download(remote) { p -> _state.update { it.copy(progress = p) } }
-                pendingReplaceKey = status.source.key
-                _state.update { it.copy(pendingUninstallPackage = status.source.packageName) }
-            } catch (e: Exception) {
-                _state.update { it.copy(error = e.message ?: "שגיאה בהורדה", replacingKey = null) }
-            } finally {
-                _state.update { it.copy(busyKey = null, progress = 0f) }
-            }
-        }
-    }
+    fun cancel(key: String) = queue.cancel(key)
 
     fun setToken(value: String) {
         prefs.token = value
