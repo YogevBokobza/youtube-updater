@@ -57,6 +57,26 @@ object Notifications {
         notify(context, status.source.key.hashCode(), notification)
     }
 
+    /** The app is in the background, so the system dialog has to wait for a tap. */
+    fun confirmInstall(context: Context, label: String, confirm: Intent) {
+        ensureChannel(context)
+        val id = ("result_$label").hashCode()
+        val pending = PendingIntent.getActivity(
+            context,
+            id,
+            confirm,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("$label מוכן להתקנה")
+            .setContentText("הקש כדי לאשר את ההתקנה")
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        notify(context, id, notification)
+    }
+
     fun installResult(context: Context, label: String, success: Boolean, message: String?) {
         ensureChannel(context)
         val text = if (success) "$label הותקן בהצלחה" else "$label נכשל${message?.let { ": $it" } ?: ""}"

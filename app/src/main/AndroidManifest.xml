@@ -4,6 +4,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Without it the system uninstall prompt closes itself without a word. -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <!-- Android 12+: update apps we installed without a dialog, when the system agrees. -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -12,6 +16,8 @@
     <queries>
         <package android:name="app.morphe.android.youtube" />
         <package android:name="app.morphe.android.apps.youtube.music" />
+        <package android:name="app.morphe.android.gms" />
+        <!-- MicroG RE 7.x and older; 8.0 moved to the package above. -->
         <package android:name="app.revanced.android.gms" />
         <!-- Gboard Patches, renamed by its "Package Rename" patch. -->
         <package android:name="dev.jason.com.google.android.inputmethod.latin" />

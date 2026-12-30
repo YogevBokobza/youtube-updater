@@ -31,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -49,6 +50,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.yogev.youtubeupdater.data.AppStatus
+import com.yogev.youtubeupdater.install.UpdateState
 import com.yogev.youtubeupdater.notify.Notifications
 
 class MainActivity : ComponentActivity() {
@@ -72,23 +74,23 @@ private fun UpdaterScreen(viewModel: MainViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var showSettings by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<AppStatus?>(null) }
+    var pending by remember { mutableStateOf<List<AppStatus>>(emptyList()) }
 
     val installPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
         val target = pending
-        pending = null
-        if (target != null && context.packageManager.canRequestPackageInstalls()) {
-            viewModel.updateApp(target)
+        pending = emptyList()
+        if (context.packageManager.canRequestPackageInstalls()) {
+            viewModel.update(target)
         }
     }
 
-    fun startUpdate(status: AppStatus) {
+    fun startUpdate(statuses: List<AppStatus>) {
         if (context.packageManager.canRequestPackageInstalls()) {
-            viewModel.updateApp(status)
+            viewModel.update(statuses)
         } else {
-            pending = status
+            pending = statuses
             val intent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}"),
@@ -126,14 +128,10 @@ private fun UpdaterScreen(viewModel: MainViewModel) {
         }
     }
 
-    // The ViewModel sets this once a signature-mismatch replace has downloaded
-    // the new build and needs the old (wrongly-signed) one removed first.
-    LaunchedEffect(state.pendingUninstallPackage) {
-        val pkg = state.pendingUninstallPackage
-        if (pkg != null) {
-            uninstall(pkg)
-            viewModel.consumePendingUninstall()
-        }
+    // A signature-mismatch replace has downloaded the new build and needs the
+    // old (wrongly-signed) one removed first.
+    LaunchedEffect(Unit) {
+        viewModel.uninstallRequests.collect { uninstall(it) }
     }
 
     // Refresh installed/available state whenever the screen returns to foreground
@@ -171,19 +169,22 @@ private fun UpdaterScreen(viewModel: MainViewModel) {
             if (state.loading) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
-            state.error?.let {
-                Spacer(Modifier.height(8.dp))
-                Text(it, color = MaterialTheme.colorScheme.error)
-            }
             Spacer(Modifier.height(8.dp))
+            val updateAll = state.updateAllItems
+            if (updateAll.size > 1) {
+                Button(onClick = { startUpdate(updateAll) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("עדכן הכל (${updateAll.size})")
+                }
+                Spacer(Modifier.height(8.dp))
+            }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 items(state.items, key = { it.source.key }) { status ->
                     AppCard(
                         status = status,
-                        busy = state.busyKey == status.source.key,
-                        replacing = state.replacingKey == status.source.key,
-                        progress = state.progress,
-                        onUpdate = { startUpdate(status) },
+                        update = state.updates[status.source.key],
+                        onUpdate = { startUpdate(listOf(status)) },
+                        onCancel = { viewModel.cancel(status.source.key) },
+                        onConfirm = { context.startActivity(it) },
                         onUninstall = { uninstall(it) },
                     )
                 }
@@ -214,10 +215,10 @@ private fun UpdaterScreen(viewModel: MainViewModel) {
 @Composable
 private fun AppCard(
     status: AppStatus,
-    busy: Boolean,
-    replacing: Boolean,
-    progress: Float,
+    update: UpdateState?,
     onUpdate: () -> Unit,
+    onCancel: () -> Unit,
+    onConfirm: (Intent) -> Unit,
     onUninstall: (String) -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
@@ -225,7 +226,11 @@ private fun AppCard(
             Text(status.source.displayName, style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "מותקן: " + (status.installedVersion ?: "לא מותקן"),
+                text = "מותקן: " + (
+                    status.installedVersion
+                        ?: status.previous?.let { "${it.version} (חבילה ישנה)" }
+                        ?: "לא מותקן"
+                    ),
                 style = MaterialTheme.typography.bodyMedium,
             )
             Text(
@@ -245,6 +250,27 @@ private fun AppCard(
                 Text(it, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
 
+            // The old package name stays installed next to the new one.
+            status.previous?.let { previous ->
+                val name = "${status.source.displayName} ${previous.version}"
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    when {
+                        previous.removable -> "$name עדיין מותקן ואין בו צורך יותר."
+                        status.isInstalled ->
+                            "$name עדיין מותקן. עדכן קודם את YouTube ו-YouTube Music, ואז אפשר להסיר אותו."
+                        else -> "הגרסה החדשה מותקנת כאפליקציה נפרדת, לצד $name."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (previous.removable) {
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(onClick = { onUninstall(previous.packageName) }) {
+                        Text("הסר $name")
+                    }
+                }
+            }
+
             // Warn about a non-RE variant and offer to remove it before installing.
             status.conflicts.forEach { conflict ->
                 Spacer(Modifier.height(8.dp))
@@ -261,26 +287,17 @@ private fun AppCard(
 
             Spacer(Modifier.height(12.dp))
 
-            if (busy) {
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(4.dp))
-                Text("מוריד… ${(progress * 100).toInt()}%", style = MaterialTheme.typography.bodySmall)
-            } else if (replacing) {
-                Text(
-                    "ההורדה הושלמה. לחץ למחיקת הגרסה הישנה — ההתקנה תמשיך אוטומטית מיד אחרי שתאשר את המחיקה.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    Button(onClick = { onUninstall(status.source.packageName) }) {
-                        Text("מחק את הגרסה הישנה")
-                    }
-                }
+            if (update != null && update.isActive) {
+                UpdateProgress(update, onCancel, onConfirm, onUninstall)
             } else {
+                if (update is UpdateState.Failed) {
+                    Text(
+                        update.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
                 if (status.signatureMismatch && status.remote != null) {
                     Text(
                         "הגרסה המותקנת חתומה אחרת מהבילד הרשמי — נדרשת מחיקה והתקנה מחדש.",
@@ -298,15 +315,65 @@ private fun AppCard(
                         status.signatureMismatch && status.remote != null ->
                             Button(onClick = onUpdate) { Text("מחק והתקן") }
                         status.updateAvailable -> Button(onClick = onUpdate) {
-                            Text(if (status.isInstalled) "עדכן" else "התקן")
+                            Text(if (status.isOnDevice) "עדכן" else "התקן")
                         }
-                        status.isInstalled -> Text("מעודכן", style = MaterialTheme.typography.bodyMedium)
+                        status.isInstalled -> Text(
+                            if (update is UpdateState.Installed) "הותקן, מעודכן ✓" else "מעודכן",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
                         else -> Button(onClick = onUpdate, enabled = status.remote != null) {
                             Text("התקן")
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+/** What a running update is doing, with the one action that can move it along. */
+@Composable
+private fun UpdateProgress(
+    update: UpdateState,
+    onCancel: () -> Unit,
+    onConfirm: (Intent) -> Unit,
+    onUninstall: (String) -> Unit,
+) {
+    val text = when (update) {
+        UpdateState.Queued -> "ממתין בתור להורדה…"
+        is UpdateState.Downloading -> "מוריד… ${(update.progress * 100).toInt()}%"
+        UpdateState.WaitingToInstall -> "ההורדה הושלמה. ממתין לתורו להתקנה…"
+        is UpdateState.AwaitingUninstall ->
+            "ההורדה הושלמה. אשר את מחיקת הגרסה הישנה, וההתקנה תמשיך לבד."
+        is UpdateState.AwaitingConfirm -> "ממתין לאישור שלך בחלון ההתקנה…"
+        UpdateState.Installing -> "מתקין… אם נפתח חלון של Play Protect, צריך לענות בו."
+        UpdateState.Installed, is UpdateState.Failed -> return
+    }
+    when (update) {
+        is UpdateState.Downloading -> LinearProgressIndicator(
+            progress = { update.progress },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        UpdateState.Installing -> LinearProgressIndicator(Modifier.fillMaxWidth())
+        else -> Unit
+    }
+    Spacer(Modifier.height(4.dp))
+    Text(text, style = MaterialTheme.typography.bodySmall)
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(onClick = onCancel) {
+            // An install the system already started may finish anyway.
+            Text(if (update is UpdateState.Installing) "הפסק להמתין" else "ביטול")
+        }
+        when (update) {
+            is UpdateState.AwaitingConfirm ->
+                Button(onClick = { onConfirm(update.confirm) }) { Text("פתח חלון אישור") }
+            is UpdateState.AwaitingUninstall ->
+                Button(onClick = { onUninstall(update.packageName) }) { Text("מחק את הגרסה הישנה") }
+            else -> Unit
         }
     }
 }

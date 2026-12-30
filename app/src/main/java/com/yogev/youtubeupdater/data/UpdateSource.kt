@@ -10,9 +10,15 @@ data class UpdateSource(
     val key: String,
     val displayName: String,
     val packageName: String,
+    /** Package name older versions used. Android treats it as a separate app. */
+    val previousPackageName: String? = null,
+    /** Signs in through MicroG, so an outdated copy may need the previous MicroG. */
+    val usesMicroG: Boolean = false,
     val owner: String,
     val repo: String,
     val assetPattern: Regex,
+    /** Used for a release that has no asset matching [assetPattern]. */
+    val fallbackAssetPattern: Regex? = null,
     val mode: Mode,
     /** How many release pages to scan (SCAN mode only). */
     val scanPages: Int = 1,
@@ -34,6 +40,9 @@ data class UpdateSource(
 
 object Sources {
 
+    /** Null under JVM unit tests, where there is no device. */
+    private val deviceAbis: List<String> = Build.SUPPORTED_ABIS.orEmpty().toList()
+
     private const val MORPHE_PATCHES = "MorpheApp/morphe-patches"
 
     /**
@@ -47,6 +56,7 @@ object Sources {
         key = "youtube",
         displayName = "YouTube Morphe",
         packageName = "app.morphe.android.youtube",
+        usesMicroG = true,
         owner = "j-hc",
         repo = "revanced-magisk-module",
         assetPattern = Regex("""^youtube-morphe-v(.+)-all\.apk$"""),
@@ -63,12 +73,13 @@ object Sources {
      * pick the variant matching the device.
      */
     private val musicAbiToken: String =
-        if (Build.SUPPORTED_ABIS.contains("arm64-v8a")) "arm64-v8a" else "arm-v7a"
+        if ("arm64-v8a" in deviceAbis) "arm64-v8a" else "arm-v7a"
 
     val MUSIC = UpdateSource(
         key = "music",
         displayName = "YouTube Music Morphe",
         packageName = "app.morphe.android.apps.youtube.music",
+        usesMicroG = true,
         owner = "j-hc",
         repo = "revanced-magisk-module",
         assetPattern = Regex("""^music-morphe-v(.+)-$musicAbiToken\.apk$"""),
@@ -99,21 +110,35 @@ object Sources {
         patchesRepo = "jasonwu1994/Gboard-patches",
     )
 
-    /** MicroG RE — clean tag-per-version releases; the universal APK. */
+    /** ABI part of the MicroG asset name, or null when only the universal APK fits. */
+    private val microgAbiToken: String? =
+        listOf("arm64-v8a", "armeabi-v7a").firstOrNull { it in deviceAbis }
+
+    private val microgUniversal = Regex("""^microg-([0-9][0-9.]*)\.apk$""")
+
+    /**
+     * MicroG RE — clean tag-per-version releases. The per-ABI APK is under half
+     * the size of the universal one.
+     *
+     * 8.0 changed the package name, so it installs next to 7.x instead of
+     * replacing it. Apps patched with Morphe patches older than 2.8.0 still use 7.x.
+     */
     val MICROG = UpdateSource(
         key = "microg",
         displayName = "MicroG RE",
-        packageName = "app.revanced.android.gms",
+        packageName = "app.morphe.android.gms",
+        previousPackageName = "app.revanced.android.gms",
         owner = "MorpheApp",
         repo = "MicroG-RE",
-        assetPattern = Regex("""^microg-([0-9][0-9.]*)\.apk$"""),
+        assetPattern = microgAbiToken
+            ?.let { Regex("""^microg-([0-9][0-9.]*)-icon-$it\.apk$""") }
+            ?: microgUniversal,
+        fallbackAssetPattern = microgUniversal,
         mode = UpdateSource.Mode.LATEST,
         conflictingPackages = listOf(
             "com.mgoogle.android.gms", // Vanced microG
             "org.microg.gms",          // standard microG
         ),
-        // Legacy ReVanced GmsCore builds used this exact package name with a
-        // different signer (versions look like "0.2.x.yymmdd" / "0.3.x.yymmdd").
         expectedSignerSha256 = "0b6c9515afb195fac59601696ba0a7907a0b217ccf720b43148427ccf64343e7",
     )
 
